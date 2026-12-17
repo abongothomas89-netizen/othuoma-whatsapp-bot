@@ -6,11 +6,15 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
 
 const phoneNumber = (process.env.PHONE_NUMBER || '').replace(/\D/g, '');
+const ownerNumber = (process.env.OWNER_NUMBER || '').replace(/\D/g, '');
 const authDirectory = path.resolve(process.env.AUTH_DIR || './auth');
 const prefix = process.env.BOT_PREFIX || '.';
 const botName = process.env.BOT_NAME || 'OTHUOMA BOT';
+const timeZone = process.env.TIME_ZONE || 'UTC';
+const packageInfo = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 const logger = pino({ level: process.env.LOG_LEVEL || 'silent' });
 
 let reconnectTimer;
@@ -33,9 +37,52 @@ function menuText() {
     `*${botName}*`,
     '',
     `${prefix}ping — check that the bot is online`,
+    `${prefix}alive — show status and uptime`,
+    `${prefix}time — show current time`,
+    `${prefix}about — show bot details`,
+    `${prefix}groupinfo — show group details`,
+    `${prefix}owner — show the linked account (owner only)`,
     `${prefix}menu — show this menu`,
     `${prefix}help — show the menu`,
   ].join('\n');
+}
+
+function formatUptime(totalSeconds) {
+  const days = Math.floor(totalSeconds / 86400);
+  const hours = Math.floor((totalSeconds % 86400) / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const parts = [];
+  if (days) parts.push(`${days}d`);
+  if (hours || days) parts.push(`${hours}h`);
+  if (minutes || hours || days) parts.push(`${minutes}m`);
+  parts.push(`${seconds}s`);
+  return parts.join(' ');
+}
+
+function isOwnerMessage(message, remoteJid) {
+  if (!ownerNumber) return false;
+  const possibleSenders = [
+    message.key?.participant,
+    message.key?.participantAlt,
+    remoteJid,
+    message.key?.remoteJidAlt,
+  ].filter(Boolean);
+
+  return possibleSenders.some((jid) => {
+    const digits = jid.split('@')[0].split(':')[0].replace(/\D/g, '');
+    return digits === ownerNumber;
+  });
+}
+
+function linkedAccountText(socket) {
+  const accountJid = socket.user?.id || '';
+  const [accountPart, server] = accountJid.split('@');
+  if (server !== 's.whatsapp.net' || !accountPart) {
+    return 'WhatsApp does not expose a phone number for this linked account.';
+  }
+  const digits = accountPart.split(':')[0].replace(/\D/g, '');
+  return digits ? `Linked WhatsApp account: +${digits}` : 'WhatsApp does not expose a phone number for this linked account.';
 }
 
 async function handleMessage(socket, message) {
@@ -50,6 +97,61 @@ async function handleMessage(socket, message) {
   switch (command.toLowerCase()) {
     case 'ping':
       reply = 'Pong! The bot is online.';
+      break;
+    case 'alive':
+      reply = `${botName} is online.\nUptime: ${formatUptime(Math.floor(process.uptime()))}`;
+      break;
+    case 'time': {
+      try {
+        const formatted = new Intl.DateTimeFormat('en-GB', {
+          dateStyle: 'full',
+          timeStyle: 'medium',
+          timeZone,
+        }).format(new Date());
+        reply = `Current time: ${formatted}\nTime zone: ${timeZone}`;
+      } catch {
+        reply = 'The configured TIME_ZONE is invalid. Set a valid IANA time-zone name in .env.';
+      }
+      break;
+    }
+    case 'about':
+      reply = [
+        `Name: ${botName}`,
+        `Version: ${packageInfo.version}`,
+        `Runtime: Node.js ${process.version}`,
+        'Connection: personal WhatsApp companion device',
+      ].join('\n');
+      break;
+    case 'groupinfo': {
+      if (!jid.endsWith('@g.us')) {
+        reply = 'Use .groupinfo in a group chat.';
+        break;
+      }
+      try {
+        const metadata = await socket.groupMetadata(jid);
+        const admins = metadata.participants.filter((participant) => participant.admin).length;
+        const created = metadata.creation
+          ? new Date(metadata.creation * 1000).toISOString().slice(0, 10)
+          : 'not available';
+        reply = [
+          `Group: ${metadata.subject || 'Unnamed group'}`,
+          `Members: ${metadata.participants.length}`,
+          `Admins: ${admins}`,
+          `Created: ${created}`,
+        ].join('\n');
+      } catch {
+        reply = 'I could not read this group’s details.';
+      }
+      break;
+    }
+    case 'owner':
+      if (!ownerNumber) {
+        reply = 'Owner lookup is disabled. Set OWNER_NUMBER in the private .env file.';
+      } else if (!isOwnerMessage(message, jid)) {
+        reply = 'Only the configured owner can use .owner.';
+      } else {
+        reply = linkedAccountText(socket);
+      }
       break;
     case 'menu':
     case 'help':
@@ -104,7 +206,7 @@ async function connect() {
     }
 
     if (connection === 'open') {
-      console.log(`${botName} connected. Commands: ${prefix}ping, ${prefix}menu`);
+      console.log(`${botName} connected. Commands: ${prefix}ping, ${prefix}alive, ${prefix}time, ${prefix}about, ${prefix}groupinfo, ${prefix}owner, ${prefix}menu`);
     }
 
     if (connection === 'close') {
